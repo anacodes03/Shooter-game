@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Task 2</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #0d0510;
+    overflow: hidden;
+    font-family: Arial, Helvetica, sans-serif;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+  }
+  canvas {
+    display: block;
+    background: #7a1fa2;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+</div>
+
+<script>
+// ===========================================================
+// CONFIG (static tuning constants — not gameplay state, so these
+// live outside gameState; they never change while the game runs)
+// ===========================================================
+const COLS = 8;
+const ROWS = 4;
+const ROOM = 160;
+const GAP  = 55;
+const WALL_T = 10;
+const OPEN_W = 46;
+const HUD_H = 40;
+
+const BULLET_SPEED = 520;
+const BULLET_R = 4;
+const BULLET_MAX_BOUNCES = 3;
+const BULLET_LIFETIME = 2.5;
+const FIRE_COOLDOWN = 0.22;
+
+const ENEMY_R = 11;
+const ENEMY_BULLET_SPEED = 320;
+const ENEMY_BULLET_DAMAGE = 8;
+const ENEMY_FIRE_RANGE = 260;
+const SCORE_PER_KILL = 100;
+const PICKUP_R = 9;
+const COIN_VALUE = 10;
+const SPEED_BOOST_MULT = 1.6;
+const SPEED_BOOST_DURATION = 6; // seconds
+const PLAYER_BASE_SPEED = 260;
+const VIEW_RADIUS = 240;   // how far the player can see
+const RAY_COUNT = 180;     // rays cast around the full circle (every 2 degrees)
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  fogCanvas.width = canvas.width;
+  fogCanvas.height = canvas.height;
+}
+window.addEventListener('resize', resize);
+
+// Separate offscreen canvas used purely as a "fog of war" mask. We draw
+// solid black on it, cut a hole matching the player's visibility
+// polygon, then stamp the whole thing onto the main canvas. Doing this
+// on a second canvas means the "cutting" (destination-out) only ever
+// affects the fog layer, never the actual game art underneath.
+const fogCanvas = document.createElement('canvas');
+const fogCtx = fogCanvas.getContext('2d');
+
+resize();
+
+function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+
+// Deterministic pseudo random so the layout is stable across restarts
+function seededRandom(seed) {
+  let s = seed;
+  return function () {
+    s = (s * 9301 + 49297) % 233280;
+    return s / 233280;
+  };
+}
+
+// ===========================================================
+// SINGLE GLOBAL STATE OBJECT
+// -----------------------------------------------------------
+// Every piece of mutable game data lives in ONE object, gameState.
+// This does NOT mean entities are recreated from scratch every
+// frame — that would wipe health, alive/dead flags, and AI state
+// 60 times a second and make combat impossible. What it means is:
+// there is exactly one place all state lives, instead of scattered
+// top-level `let`/`const` variables. main_game_loop() reads and
+// mutates THIS object, every frame, without ever replacing it.
+// ===========================================================
+const gameState = {
+  rooms: [],
+  walls: [],
+  doors: [],
+  wallSegments: [], // walls converted to raycastable line edges — see generateWorld()
+  player: null,
+  enemies: [],
+  bullets: [],
+  pickups: [],
+  currency: 0,
+  activePowerup: null, // { type: 'speed', timeLeft: seconds } or null
+  camera: { x: 0, y: 0 },
+  keys: { w: false, a: false, s: false, d: false },
+  mouse: { x: 0, y: 0 },
+  mouseDown: false,
+  fireTimer: 0,
+  score: 0,
+  elapsedTime: 0,
+  paused: false,
+  gameOver: false,
+  gameWon: false,
+  currentRoomIndex: -1,
+  roomFlash: 0, // 0..1, brief visual pulse on entering a new room, decays over time
+  visionMode: true, // true = fog-of-war restricted vision, false = full map visible
+  worldW: 0,
+  worldH: 0
+};
+
+// ===========================================================
+// WORLD GENERATION — builds rooms/walls/doors ONCE. This does not
+// need to be redone on restart since the layout is deterministic.
+// ===========================================================
+function roomOrigin(col, row) {
+  return {
+    x: GAP + col * (ROOM + GAP),
+    y: HUD_H + GAP + row * (ROOM + GAP)
+  };
+}
+
+function generateWorld() {
+  const rand = seededRandom(42);
+  const rooms = [];
+  const walls = [];
+  const doors = [];
+
+  for (let row = 0; row < ROWS; row++) {
+    for (let col = 0; col < COLS; col++) {
+      const { x, y } = roomOrigin(col, row);
+      const sides = ['top', 'right', 'bottom', 'left'];
+      const openCount = rand() < 0.35 ? 2 : 1;
+      const openings = {};
+      const shuffled = sides.slice().sort(() => rand() - 0.5);
+      for (let i = 0; i < openCount; i++) openings[shuffled[i]] = true;
+
+      rooms.push({ x, y, size: ROOM, openings, seed: rand() });
+
+      const sideDefs = [
+        { name: 'top',    full: { x: x, y: y - WALL_T / 2, w: ROOM, h: WALL_T }, horiz: true },
+        { name: 'bottom', full: { x: x, y: y + ROOM - WALL_T / 2, w: ROOM, h: WALL_T }, horiz: true },
+        { name: 'left',   full: { x: x - WALL_T / 2, y: y, w: WALL_T, h: ROOM }, horiz: false },
+        { name: 'right',  full: { x: x + ROOM - WALL_T / 2, y: y, w: WALL_T, h: ROOM }, horiz: false }
+      ];
+
+      sideDefs.forEach(side => {
+        if (openings[side.name]) {
+          const segLen = (ROOM - OPEN_W) / 2;
+          if (side.horiz) {
+            walls.push({ x: side.full.x, y: side.full.y, w: segLen, h: WALL_T });
+            walls.push({ x: side.full.x + ROOM - segLen, y: side.full.y, w: segLen, h: WALL_T });
+            doors.push({ x: side.full.x + segLen, y: side.full.y, w: OPEN_W, h: WALL_T });
+          } else {
+            walls.push({ x: side.full.x, y: side.full.y, w: WALL_T, h: segLen });
+            walls.push({ x: side.full.x, y: side.full.y + ROOM - segLen, w: WALL_T, h: segLen });
+            doors.push({ x: side.full.x, y: side.full.y + segLen, w: WALL_T, h: OPEN_W });
+          }
+        } else {
+          walls.push(side.full);
+        }
+      });
+    }
+  }
+
+  gameState.rooms = rooms;
+  gameState.walls = walls;
+  gameState.doors = doors;
+  gameState.worldW = GAP + COLS * (ROOM + GAP);
+  gameState.worldH = HUD_H + GAP + ROWS * (ROOM + GAP);
+
+  // Raycasting works on line segments, not rectangles — so every wall
+  // rect becomes its 4 boundary edges. A ray can only be "blocked" by
+  // crossing one of these lines, never by the rectangle's interior.
+  const wallSegments = [];
+  for (const w of walls) {
+    wallSegments.push({ x1: w.x,       y1: w.y,       x2: w.x + w.w, y2: w.y });       // top
+    wallSegments.push({ x1: w.x,       y1: w.y + w.h, x2: w.x + w.w, y2: w.y + w.h }); // bottom
+    wallSegments.push({ x1: w.x,       y1: w.y,       x2: w.x,       y2: w.y + w.h }); // left
+    wallSegments.push({ x1: w.x + w.w, y1: w.y,       x2: w.x + w.w, y2: w.y + w.h }); // right
+  }
+  gameState.wallSegments = wallSegments;
+}
+
+// Two archetypes with meaningfully different behavior, not just palette
+// swaps: GRUNT closes the distance and is comparatively fragile/fast to
+// kill; TURRET never moves at all, but sees farther, hits harder, and
+// has more HP to compensate for being an easier target to out-position.
+const ENEMY_TYPES = {
+  grunt: {
+    r: 11, hp: 30, color: '#e02020',
+    chaseSpeed: 90, detectRange: 220, attackRange: 240,
+    visionHalfAngle: Math.PI / 4, closeRange: 60,
+    fireCooldown: 1.1, bulletSpeed: 320, bulletDamage: 8
+  },
+  turret: {
+    r: 14, hp: 55, color: '#8833ee',
+    chaseSpeed: 0, detectRange: 300, attackRange: 300,
+    visionHalfAngle: Math.PI / 3, closeRange: 80,
+    fireCooldown: 1.8, bulletSpeed: 260, bulletDamage: 14
+  }
+};
+
+function spawnEnemies() {
+  const enemies = [];
+  for (const room of gameState.rooms) {
+    const r = seededRandom(Math.floor(room.seed * 100000));
+    const ex = room.x + 30 + r() * (room.size - 60);
+    const ey = room.y + 30 + r() * (room.size - 60);
+
+    const typeKey = r() < 0.5 ? 'grunt' : 'turret';
+    const t = ENEMY_TYPES[typeKey];
+
+    enemies.push({
+      x: ex, y: ey,
+      type: typeKey,
+      r: t.r,
+      hp: t.hp,
+      maxHp: t.hp,
+      alive: true,
+      color: t.color,
+      // Full state machine: idle -> alert -> chasing -> attacking -> dead
+      state: 'idle',
+      alertTimer: 0,
+      alertDuration: 0.4,      // brief "I noticed something" pause before committing
+      leashMultiplier: 1.6,    // give up and return to idle beyond detectRange * this
+      detectRange: t.detectRange,
+      attackRange: t.attackRange,
+      chaseSpeed: t.chaseSpeed,
+      homeMinX: room.x + t.r,
+      homeMaxX: room.x + room.size - t.r,
+      homeMinY: room.y + t.r,
+      homeMaxY: room.y + room.size - t.r,
+      roomX: room.x,
+      roomY: room.y,
+      roomSize: room.size,
+      fireCooldown: t.fireCooldown,
+      fireTimer: r() * t.fireCooldown,
+      bulletSpeed: t.bulletSpeed,
+      bulletDamage: t.bulletDamage,
+      facingAngle: r() * Math.PI * 2,
+      visionHalfAngle: t.visionHalfAngle,
+      closeRange: t.closeRange
+    });
+  }
+  gameState.enemies = enemies;
+}
+
+function spawnPickups() {
+  const pickups = [];
+  for (const room of gameState.rooms) {
+    // Offset the seed so this stream of random numbers is independent
+    // from the one spawnEnemies() already drew from this room's seed —
+    // otherwise a pickup would land on the exact same spot as the enemy.
+    const r = seededRandom(Math.floor(room.seed * 100000) + 777);
+    if (r() > 0.6) continue; // not every room gets a pickup
+
+    const px = room.x + 30 + r() * (room.size - 60);
+    const py = room.y + 30 + r() * (room.size - 60);
+    const type = r() < 0.75 ? 'coin' : 'speed';
+    pickups.push({ x: px, y: py, type, collected: false });
+  }
+  gameState.pickups = pickups;
+}
+
+function spawnPlayer() {
+  gameState.player = {
+    x: GAP / 2 + 10,
+    y: HUD_H + GAP / 2 + 10,
+    r: 12,
+    speed: PLAYER_BASE_SPEED,
+    color: '#f5e02a',
+    angle: 0,
+    hp: 100,
+    maxHp: 100
+  };
+}
+
+// initGame() — (re)initializes everything that changes during play.
+// Called once on load, and again on restart, WITHOUT reloading the page.
+function initGame() {
+  spawnPlayer();
+  spawnEnemies();
+  spawnPickups();
+  gameState.bullets = [];
+  gameState.camera = { x: 0, y: 0 };
+  gameState.fireTimer = 0;
+  gameState.score = 0;
+  gameState.currency = 0;
+  gameState.activePowerup = null;
+  gameState.elapsedTime = 0;
+  gameState.paused = false;
+  gameState.gameOver = false;
+  gameState.gameWon = false;
+  gameState.currentRoomIndex = -1;
+}
+
+// ===========================================================
+// AUDIO — synthesized with the Web Audio API (oscillator + gain),
+// no external sound files needed. Browsers block audio until a
+// user gesture; our first click (to shoot) satisfies that.
+// ===========================================================
+let audioCtx = null;
+function getAudioCtx() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+function playTone(freq, duration, type, volume) {
+  try {
+    const ac = getAudioCtx();
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    gain.gain.value = volume;
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.start();
+    gain.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + duration);
+    osc.stop(ac.currentTime + duration);
+  } catch (err) { /* audio not critical to gameplay — fail silently */ }
+}
+const sfx = {
+  playerShoot: () => playTone(880, 0.07, 'square', 0.07),
+  enemyShoot:  () => playTone(220, 0.07, 'square', 0.05),
+  damage:      () => playTone(140, 0.15, 'sawtooth', 0.15),
+  death:       () => playTone(90, 0.35, 'triangle', 0.2),
+  roomEnter:   () => playTone(520, 0.12, 'sine', 0.06),
+  pickup:      () => playTone(700, 0.1, 'triangle', 0.1)
+};
+
+// ===========================================================
+// INPUT
+// ===========================================================
+canvas.addEventListener('mousemove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  gameState.mouse.x = e.clientX - rect.left;
+  gameState.mouse.y = e.clientY - rect.top;
+});
+canvas.addEventListener('mousedown', () => { gameState.mouseDown = true; });
+canvas.addEventListener('mouseup', () => { gameState.mouseDown = false; });
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || k === 'arrowup') gameState.keys.w = true;
+  if (k === 'a' || k === 'arrowleft') gameState.keys.a = true;
+  if (k === 's' || k === 'arrowdown') gameState.keys.s = true;
+  if (k === 'd' || k === 'arrowright') gameState.keys.d = true;
+
+  if (k === 'p' || k === 'escape') {
+    if (!gameState.gameOver && !gameState.gameWon) {
+      gameState.paused = !gameState.paused;
+    }
+  }
+  if (k === 'v') {
+    gameState.visionMode = !gameState.visionMode;
+  }
+  if (k === 'r' && (gameState.gameOver || gameState.gameWon)) {
+    initGame();
+  }
+});
+window.addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || k === 'arrowup') gameState.keys.w = false;
+  if (k === 'a' || k === 'arrowleft') gameState.keys.a = false;
+  if (k === 's' || k === 'arrowdown') gameState.keys.s = false;
+  if (k === 'd' || k === 'arrowright') gameState.keys.d = false;
+});
+
+// ===========================================================
+// COLLISION HELPERS
+// ===========================================================
+function resolveWallCollision(ball) {
+  for (const wall of gameState.walls) {
+    const closestX = clamp(ball.x, wall.x, wall.x + wall.w);
+    const closestY = clamp(ball.y, wall.y, wall.y + wall.h);
+    const dx = ball.x - closestX;
+    const dy = ball.y - closestY;
+    const distSq = dx * dx + dy * dy;
+    if (distSq < ball.r * ball.r) {
+      const dist = Math.sqrt(distSq) || 0.0001;
+      const overlap = ball.r - dist;
+      ball.x += (dx / dist) * overlap;
+      ball.y += (dy / dist) * overlap;
+    }
+  }
+}
+
+function resolveBulletWalls(b) {
+  for (const wall of gameState.walls) {
+    const closestX = clamp(b.x, wall.x, wall.x + wall.w);
+    const closestY = clamp(b.y, wall.y, wall.y + wall.h);
+    const dx = b.x - closestX;
+    const dy = b.y - closestY;
+    const distSq = dx * dx + dy * dy;
+    if (distSq < b.r * b.r) {
+      const dist = Math.sqrt(distSq) || 0.0001;
+      const nx = dx / dist, ny = dy / dist;
+      const overlap = b.r - dist;
+      b.x += nx * overlap;
+      b.y += ny * overlap;
+      const dot = b.vx * nx + b.vy * ny;
+      b.vx -= 2 * dot * nx;
+      b.vy -= 2 * dot * ny;
+      b.bouncesLeft--;
+      return;
+    }
+  }
+}
+
+function resolveBulletEnemies(b) {
+  for (const e of gameState.enemies) {
+    if (!e.alive) continue;
+    const dx = b.x - e.x;
+    const dy = b.y - e.y;
+    const distSq = dx * dx + dy * dy;
+    const rSum = b.r + e.r;
+    if (distSq < rSum * rSum) {
+      e.hp -= 10;
+      sfx.damage();
+      if (e.hp <= 0) {
+        e.hp = 0;
+        e.alive = false;
+        e.state = 'dead';
+        gameState.score += SCORE_PER_KILL;
+        sfx.death();
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveBulletPlayer(b) {
+  const player = gameState.player;
+  const dx = b.x - player.x;
+  const dy = b.y - player.y;
+  const distSq = dx * dx + dy * dy;
+  const rSum = b.r + player.r;
+  if (distSq < rSum * rSum) {
+    player.hp -= (b.damage || ENEMY_BULLET_DAMAGE);
+    sfx.damage();
+    if (player.hp < 0) player.hp = 0;
+    return true;
+  }
+  return false;
+}
+
+// ===========================================================
+// VISION — raycasting
+// ===========================================================
+
+// Given a ray (origin ox,oy + unit direction dx,dy) and a segment
+// (x1,y1)-(x2,y2), find where they cross.
+// Returns the distance along the ray to the crossing point, or null
+// if they don't cross in front of the ray / within the segment.
+function raySegmentIntersect(ox, oy, dx, dy, x1, y1, x2, y2) {
+  const sx = x2 - x1, sy = y2 - y1; // segment's own direction vector
+
+  // denom is (ray direction) cross (segment direction). If it's ~0,
+  // the ray and segment are parallel and don't cross at a single point.
+  const denom = sx * dy - sy * dx;
+  if (Math.abs(denom) < 1e-9) return null;
+
+  // t2 = how far along the SEGMENT (0 = start, 1 = end) the crossing is
+  const t2 = (dx * (y1 - oy) + dy * (ox - x1)) / denom;
+  if (t2 < 0 || t2 > 1) return null; // crossing is outside the segment's endpoints
+
+  // t1 = how far along the RAY the crossing is (this is our distance,
+  // since dx,dy is a unit vector)
+  let t1;
+  if (Math.abs(dx) > 1e-9) {
+    t1 = (x1 + sx * t2 - ox) / dx;
+  } else {
+    t1 = (y1 + sy * t2 - oy) / dy;
+  }
+  if (t1 < 0) return null; // crossing is behind the ray's origin
+
+  return t1;
+}
+
+// Casts RAY_COUNT rays in a full circle from (ox,oy), finds the closest
+// wall each one hits (or VIEW_RADIUS if none), and returns the hit
+// points in angle order — which is exactly a polygon describing
+// everything visible from that point.
+function computeVisibilityPolygon(ox, oy, radius, rayCount) {
+  // Broad-phase culling: most of the map's walls are nowhere near the
+  // player, so it's wasteful to test every ray against every segment
+  // in the entire level. Filter down to only segments whose midpoint
+  // is within range first — cheap distance check, done once per frame
+  // instead of once per ray.
+  const nearby = [];
+  for (const seg of gameState.wallSegments) {
+    const midX = (seg.x1 + seg.x2) / 2;
+    const midY = (seg.y1 + seg.y2) / 2;
+    const dx = midX - ox, dy = midY - oy;
+    if (dx * dx + dy * dy <= (radius + 40) * (radius + 40)) nearby.push(seg);
+  }
+
+  // Uniform angles give a roughly circular sweep, but two rays only a
+  // few degrees apart can land on opposite sides of a wall corner —
+  // one skimming past into open space, one hitting the wall right
+  // there. Connecting those two very-different-length points with a
+  // straight line (which we must, to fill a polygon) draws a long
+  // false-visibility sliver straight through solid geometry. Fix:
+  // also cast rays AT each nearby corner, and a hair to each side of
+  // it, so the shadow edge is captured precisely instead of guessed
+  // at by whatever the uniform grid happened to land near.
+  const angleSet = new Set();
+  for (let i = 0; i < rayCount; i++) angleSet.add((i / rayCount) * Math.PI * 2);
+
+  const CORNER_EPS = 0.0003; // radians — a hair to each side of a corner
+  for (const seg of nearby) {
+    for (const [ex, ey] of [[seg.x1, seg.y1], [seg.x2, seg.y2]]) {
+      const a = Math.atan2(ey - oy, ex - ox);
+      angleSet.add(a - CORNER_EPS);
+      angleSet.add(a);
+      angleSet.add(a + CORNER_EPS);
+    }
+  }
+  const angles = Array.from(angleSet).sort((a, b) => a - b);
+
+  const points = [];
+  for (const angle of angles) {
+    const dx = Math.cos(angle), dy = Math.sin(angle);
+    let closestDist = radius; // default: nothing hit, ray reaches full view distance
+
+    for (const seg of nearby) {
+      const t = raySegmentIntersect(ox, oy, dx, dy, seg.x1, seg.y1, seg.x2, seg.y2);
+      if (t !== null && t < closestDist) closestDist = t;
+    }
+
+    points.push({ x: ox + dx * closestDist, y: oy + dy * closestDist });
+  }
+  return points;
+}
+
+
+function fireBullet() {
+  const player = gameState.player;
+  gameState.bullets.push({
+    x: player.x + Math.cos(player.angle) * (player.r + BULLET_R + 1),
+    y: player.y + Math.sin(player.angle) * (player.r + BULLET_R + 1),
+    vx: Math.cos(player.angle) * BULLET_SPEED,
+    vy: Math.sin(player.angle) * BULLET_SPEED,
+    r: BULLET_R,
+    bouncesLeft: BULLET_MAX_BOUNCES,
+    life: BULLET_LIFETIME,
+    owner: 'player'
+  });
+  sfx.playerShoot();
+}
+
+function enemyFireBullet(e) {
+  const player = gameState.player;
+  const angle = Math.atan2(player.y - e.y, player.x - e.x);
+  gameState.bullets.push({
+    x: e.x + Math.cos(angle) * (e.r + BULLET_R + 1),
+    y: e.y + Math.sin(angle) * (e.r + BULLET_R + 1),
+    vx: Math.cos(angle) * e.bulletSpeed,
+    vy: Math.sin(angle) * e.bulletSpeed,
+    r: BULLET_R,
+    bouncesLeft: BULLET_MAX_BOUNCES,
+    life: BULLET_LIFETIME,
+    owner: 'enemy',
+    damage: e.bulletDamage
+  });
+  sfx.enemyShoot();
+}
+
+function updateBullets(dt) {
+  gameState.fireTimer -= dt;
+  if (gameState.mouseDown && gameState.fireTimer <= 0) {
+    fireBullet();
+    gameState.fireTimer = FIRE_COOLDOWN;
+  }
+
+  const bullets = gameState.bullets;
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.life -= dt;
+
+    // Tunneling fix: sub-step fast movement so no single check can
+    // skip past a wall or entity thinner than the distance travelled.
+    const totalDist = Math.hypot(b.vx, b.vy) * dt;
+    const maxStep = WALL_T / 2;
+    const steps = Math.max(1, Math.ceil(totalDist / maxStep));
+    const stepDt = dt / steps;
+
+    for (let s = 0; s < steps; s++) {
+      b.x += b.vx * stepDt;
+      b.y += b.vy * stepDt;
+      resolveBulletWalls(b);
+
+      let hit = false;
+      if (b.owner === 'player') hit = resolveBulletEnemies(b);
+      else if (b.owner === 'enemy') hit = resolveBulletPlayer(b);
+
+      if (hit) { b.life = -1; break; }
+    }
+
+    if (b.life <= 0 || b.bouncesLeft < 0 ||
+        b.x < 0 || b.x > gameState.worldW || b.y < 0 || b.y > gameState.worldH) {
+      bullets.splice(i, 1);
+    }
+  }
+}
+
+// ===========================================================
+// ENEMIES
+// ===========================================================
+function updateEnemies(dt) {
+  const player = gameState.player;
+  for (const e of gameState.enemies) {
+    if (!e.alive) continue;
+
+    const dx = player.x - e.x;
+    const dy = player.y - e.y;
+    const distSq = dx * dx + dy * dy;
+    const dist = Math.sqrt(distSq) || 0.0001;
+    const leashRange = e.detectRange * e.leashMultiplier;
+
+    switch (e.state) {
+
+      case 'idle': {
+        // Two independent triggers, evaluated separately per the spec:
+        // a directional vision cone, and a close-range "notices you
+        // regardless of facing" proximity/sound trigger.
+        let detected = false;
+        if (dist < e.closeRange) {
+          detected = true;
+        } else if (dist < e.detectRange) {
+          const angleToPlayer = Math.atan2(dy, dx);
+          let diff = angleToPlayer - e.facingAngle;
+          diff = Math.atan2(Math.sin(diff), Math.cos(diff)); // normalize to [-PI, PI]
+          if (Math.abs(diff) < e.visionHalfAngle) detected = true;
+        }
+        if (detected) {
+          e.state = 'alert';
+          e.alertTimer = e.alertDuration;
+        }
+        break;
+      }
+
+      case 'alert': {
+        // A brief "noticed something" beat before committing to chase —
+        // gives the player a fair reaction window instead of the bot
+        // reacting with zero-latency omniscience the instant it detects.
+        e.alertTimer -= dt;
+        if (e.alertTimer <= 0) e.state = 'chasing';
+        if (dist > leashRange) e.state = 'idle'; // lost interest before fully alerting
+        break;
+      }
+
+      case 'chasing': {
+        if (dist <= e.attackRange) {
+          e.state = 'attacking';
+          break;
+        }
+        // chaseSpeed of 0 (turrets) means this branch simply does nothing
+        // but the state can still legally reach 'chasing' briefly —
+        // it'll fall straight into 'attacking' next frame once in range,
+        // since attackRange >= detectRange for the turret preset.
+        if (e.chaseSpeed > 0) {
+          const nx = dx / dist, ny = dy / dist;
+          e.x += nx * e.chaseSpeed * dt;
+          e.y += ny * e.chaseSpeed * dt;
+          resolveWallCollision(e);
+          e.x = clamp(e.x, e.homeMinX, e.homeMaxX);
+          e.y = clamp(e.y, e.homeMinY, e.homeMaxY);
+        }
+        if (dist > leashRange) e.state = 'idle';
+        break;
+      }
+
+      case 'attacking': {
+        if (dist > e.attackRange) {
+          e.state = 'chasing';
+          break;
+        }
+        e.fireTimer -= dt;
+        if (e.fireTimer <= 0) {
+          enemyFireBullet(e);
+          e.fireTimer = e.fireCooldown;
+        }
+        if (dist > leashRange) e.state = 'idle';
+        break;
+      }
+    }
+  }
+
+  if (!gameState.gameWon && gameState.enemies.every(e => !e.alive)) {
+    gameState.gameWon = true;
+  }
+}
+
+// ===========================================================
+// PICKUPS (currency + one simple powerup)
+// ===========================================================
+function updatePickups(dt) {
+  const player = gameState.player;
+
+  for (const p of gameState.pickups) {
+    if (p.collected) continue;
+    const dx = p.x - player.x, dy = p.y - player.y;
+    const rSum = PICKUP_R + player.r;
+    if (dx * dx + dy * dy < rSum * rSum) {
+      p.collected = true;
+      sfx.pickup();
+      if (p.type === 'coin') {
+        gameState.currency += COIN_VALUE;
+      } else if (p.type === 'speed') {
+        gameState.activePowerup = { type: 'speed', timeLeft: SPEED_BOOST_DURATION };
+        player.speed = PLAYER_BASE_SPEED * SPEED_BOOST_MULT;
+      }
+    }
+  }
+
+  // Count the active powerup down and revert its effect when it expires
+  // — reverting explicitly to PLAYER_BASE_SPEED (not just "whatever it
+  // was before") avoids compounding if a second speed pickup were ever
+  // collected while one is still active.
+  if (gameState.activePowerup) {
+    gameState.activePowerup.timeLeft -= dt;
+    if (gameState.activePowerup.timeLeft <= 0) {
+      gameState.activePowerup = null;
+      player.speed = PLAYER_BASE_SPEED;
+    }
+  }
+}
+
+// ===========================================================
+// ROOM TRACKING (for room-transition sound + future per-room logic)
+// ===========================================================
+function updateCurrentRoom() {
+  const player = gameState.player;
+  const idx = gameState.rooms.findIndex(r =>
+    player.x >= r.x && player.x <= r.x + r.size &&
+    player.y >= r.y && player.y <= r.y + r.size
+  );
+  if (idx !== gameState.currentRoomIndex) {
+    gameState.currentRoomIndex = idx;
+    if (idx !== -1) {
+      sfx.roomEnter();
+      gameState.roomFlash = 1; // full pulse; fades out over the next few frames
+    }
+  }
+}
+
+// ===========================================================
+// CAMERA
+// ===========================================================
+const CAMERA_SMOOTH = 10; // higher = camera catches up faster; lower = laggier/smoother
+
+function updateCamera(dt) {
+  const player = gameState.player;
+  const targetX = clamp(player.x - canvas.width / 2, 0, Math.max(0, gameState.worldW - canvas.width));
+  const targetY = clamp(player.y - canvas.height / 2, 0, Math.max(0, gameState.worldH - canvas.height));
+
+  // Exponential smoothing: move a fraction of the remaining distance to
+  // the target each frame, instead of jumping straight to it. The
+  // fraction is scaled by dt (via Math.min(1, CAMERA_SMOOTH*dt)) so the
+  // catch-up speed stays consistent whether the game runs at 30fps or
+  // 144fps — without this, the camera would visibly lag more on faster
+  // machines and less on slower ones, purely from frame-rate differences.
+  const t = Math.min(1, CAMERA_SMOOTH * dt);
+  gameState.camera.x += (targetX - gameState.camera.x) * t;
+  gameState.camera.y += (targetY - gameState.camera.y) * t;
+}
+
+// ===========================================================
+// UPDATE
+// ===========================================================
+function update(dt) {
+  if (gameState.paused || gameState.gameOver || gameState.gameWon) return;
+
+  gameState.elapsedTime += dt;
+
+  const player = gameState.player;
+  const keys = gameState.keys;
+  let dx = 0, dy = 0;
+  if (keys.w) dy -= 1;
+  if (keys.s) dy += 1;
+  if (keys.a) dx -= 1;
+  if (keys.d) dx += 1;
+
+  if (dx !== 0 || dy !== 0) {
+    const len = Math.sqrt(dx * dx + dy * dy);
+    dx /= len; dy /= len;
+    player.x += dx * player.speed * dt;
+    player.y += dy * player.speed * dt;
+  }
+
+  player.x = clamp(player.x, player.r, gameState.worldW - player.r);
+  player.y = clamp(player.y, player.r, gameState.worldH - player.r);
+
+  resolveWallCollision(player);
+  resolveWallCollision(player);
+
+  const mouseWorldX = gameState.mouse.x + gameState.camera.x;
+  const mouseWorldY = gameState.mouse.y + gameState.camera.y;
+  player.angle = Math.atan2(mouseWorldY - player.y, mouseWorldX - player.x);
+
+  updateBullets(dt);
+  updateEnemies(dt);
+  updatePickups(dt);
+  updateCurrentRoom();
+  updateCamera(dt);
+
+  // Decay the room-entry flash smoothly back to 0 over ~0.35s
+  gameState.roomFlash = Math.max(0, gameState.roomFlash - dt / 0.35);
+
+  if (player.hp <= 0) gameState.gameOver = true;
+}
+
+// ===========================================================
+// RENDER
+// ===========================================================
+function formatTime(t) {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+function renderFog() {
+  const player = gameState.player;
+  const poly = computeVisibilityPolygon(player.x, player.y, VIEW_RADIUS, RAY_COUNT);
+
+  fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
+  // Slightly translucent instead of pure opaque black — areas outside
+  // sight are still heavily obscured, but don't read as a flat void.
+  fogCtx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+  fogCtx.fillRect(0, 0, fogCanvas.width, fogCanvas.height);
+
+  fogCtx.save();
+  fogCtx.globalCompositeOperation = 'destination-out';
+  // Blurring the cutout softens its edges — without this, the visibility
+  // polygon's straight ray-to-ray segments are visible as hard facets,
+  // which reads as a rigid geometric "cone" instead of natural light
+  // spilling into a space. This blurs BOTH the wall-shadow edges and the
+  // outer view-distance boundary uniformly, in one cheap step.
+  fogCtx.filter = 'blur(16px)';
+  fogCtx.beginPath();
+  fogCtx.moveTo(poly[0].x - gameState.camera.x, poly[0].y - gameState.camera.y);
+  for (let i = 1; i < poly.length; i++) {
+    fogCtx.lineTo(poly[i].x - gameState.camera.x, poly[i].y - gameState.camera.y);
+  }
+  fogCtx.closePath();
+  fogCtx.fill();
+  fogCtx.restore(); // also resets the filter, since it was set inside save/restore
+
+  ctx.drawImage(fogCanvas, 0, 0);
+}
+
+function draw() {
+  const player = gameState.player;
+
+  ctx.fillStyle = '#7a1fa2';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.save();
+  ctx.translate(-gameState.camera.x, -gameState.camera.y);
+
+  ctx.fillStyle = '#2e8b2e';
+  for (const room of gameState.rooms) {
+    ctx.fillRect(room.x, room.y, room.size, room.size);
+  }
+
+  for (const p of gameState.pickups) {
+    if (p.collected) continue;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, PICKUP_R, 0, Math.PI * 2);
+    ctx.fillStyle = p.type === 'coin' ? '#ffd23d' : '#3ddcff';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#00000055';
+    ctx.stroke();
+  }
+
+  for (const e of gameState.enemies) {
+    if (!e.alive) continue;
+
+    if (e.state === 'idle') {
+      // Clip to the enemy's own room — otherwise the wedge (which can be
+      // wider than a room, e.g. the turret's detectRange of 300 vs a
+      // 160px room) gets drawn straight through the wall and washes out
+      // into the corridor, even though the enemy itself can't go there.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(e.roomX, e.roomY, e.roomSize, e.roomSize);
+      ctx.clip();
+
+      ctx.beginPath();
+      ctx.moveTo(e.x, e.y);
+      ctx.arc(e.x, e.y, e.detectRange, e.facingAngle - e.visionHalfAngle, e.facingAngle + e.visionHalfAngle);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 220, 80, 0.15)';
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    const hpRatio = e.hp / e.maxHp;
+    ctx.fillStyle = '#3ddc3d';
+    ctx.fillRect(e.x - 14, e.y - 22, 28 * hpRatio, 4);
+
+    const stateColors = {
+      idle: e.color,
+      alert: '#ffee55',
+      chasing: '#ff8833',
+      attacking: '#ff2222'
+    };
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
+    ctx.fillStyle = stateColors[e.state] || e.color;
+    ctx.fill();
+
+    if (e.state === 'alert') {
+      ctx.fillStyle = '#ffee55';
+      ctx.font = 'bold 16px Arial';
+      ctx.fillText('!', e.x - 3, e.y - e.r - 8);
+    }
+  }
+
+  ctx.fillStyle = '#f5a623';
+  for (const d of gameState.doors) {
+    ctx.fillRect(d.x, d.y, d.w, d.h);
+  }
+
+  ctx.fillStyle = '#111111';
+  for (const w of gameState.walls) {
+    ctx.fillRect(w.x, w.y, w.w, w.h);
+  }
+
+  for (const b of gameState.bullets) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fillStyle = b.owner === 'enemy' ? '#ff8844' : '#ffffff';
+    ctx.fill();
+  }
+
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+  ctx.fillStyle = player.color;
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#333';
+  ctx.stroke();
+
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(player.x, player.y);
+  ctx.lineTo(
+    player.x + Math.cos(player.angle) * (player.r + 14),
+    player.y + Math.sin(player.angle) * (player.r + 14)
+  );
+  ctx.stroke();
+
+  ctx.restore();
+
+  if (gameState.visionMode) {
+    renderFog();
+
+    if (gameState.roomFlash > 0) {
+      ctx.fillStyle = 'rgba(255, 245, 200, ' + (0.18 * gameState.roomFlash) + ')';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+  }
+
+  // -------------------------------------------------------
+  // HUD — fixed to screen space (drawn after ctx.restore(), so
+  // it ignores the camera translate). Uses canvas.width/height
+  // instead of hardcoded pixels, so it adapts to any window size.
+  // -------------------------------------------------------
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 20px Arial';
+  ctx.fillText('Health: ' + Math.ceil(player.hp), 16, 26);
+
+  ctx.font = 'bold 16px Arial';
+  ctx.fillText('Score: ' + gameState.score, 16, 50);
+  ctx.fillText('Time: ' + formatTime(gameState.elapsedTime), 16, 72);
+
+  ctx.font = '13px Arial';
+  ctx.fillStyle = '#e8d6f0';
+  ctx.fillText('Powerups: ' + (gameState.activePowerup
+    ? 'Speed Boost (' + Math.ceil(gameState.activePowerup.timeLeft) + 's)'
+    : 'None'), canvas.width - 220, 26);
+  ctx.fillText('Currency: ' + gameState.currency, canvas.width - 220, 46);
+
+  ctx.fillText('WASD move · mouse aim · click fire · P pause · V vision: ' +
+    (gameState.visionMode ? 'restricted' : 'full'), 16, canvas.height - 14);
+
+  if (gameState.paused) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 36px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', canvas.width / 2, canvas.height / 2);
+    ctx.font = '15px Arial';
+    ctx.fillText('Press P to resume', canvas.width / 2, canvas.height / 2 + 34);
+    ctx.textAlign = 'left';
+  }
+
+  if (gameState.gameOver || gameState.gameWon) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = gameState.gameWon ? '#44ff77' : '#ff4444';
+    ctx.font = 'bold 42px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(gameState.gameWon ? 'YOU WIN' : 'GAME OVER', canvas.width / 2, canvas.height / 2 - 10);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px Arial';
+    ctx.fillText('Final Score: ' + gameState.score, canvas.width / 2, canvas.height / 2 + 28);
+    ctx.font = '15px Arial';
+    ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 56);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ===========================================================
+// main_game_loop — the single entry point driven by
+// requestAnimationFrame. Reads dt, calls update() then draw(),
+// and NEVER reconstructs gameState — it only mutates it in place.
+// ===========================================================
+let lastTime = performance.now();
+
+function main_game_loop(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(main_game_loop);
+}
+
+generateWorld();
+initGame();
+requestAnimationFrame(main_game_loop);
+</script>
+</body>
+</html>
