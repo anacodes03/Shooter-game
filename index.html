@@ -28,10 +28,7 @@
 </div>
 
 <script>
-// ===========================================================
-// CONFIG (static tuning constants — not gameplay state, so these
-// live outside gameState; they never change while the game runs)
-// ===========================================================
+
 const COLS = 8;
 const ROWS = 4;
 const ROOM = 160;
@@ -70,11 +67,6 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 
-// Separate offscreen canvas used purely as a "fog of war" mask. We draw
-// solid black on it, cut a hole matching the player's visibility
-// polygon, then stamp the whole thing onto the main canvas. Doing this
-// on a second canvas means the "cutting" (destination-out) only ever
-// affects the fog layer, never the actual game art underneath.
 const fogCanvas = document.createElement('canvas');
 const fogCtx = fogCanvas.getContext('2d');
 
@@ -91,28 +83,18 @@ function seededRandom(seed) {
   };
 }
 
-// ===========================================================
-// SINGLE GLOBAL STATE OBJECT
-// -----------------------------------------------------------
-// Every piece of mutable game data lives in ONE object, gameState.
-// This does NOT mean entities are recreated from scratch every
-// frame — that would wipe health, alive/dead flags, and AI state
-// 60 times a second and make combat impossible. What it means is:
-// there is exactly one place all state lives, instead of scattered
-// top-level `let`/`const` variables. main_game_loop() reads and
-// mutates THIS object, every frame, without ever replacing it.
-// ===========================================================
+
 const gameState = {
   rooms: [],
   walls: [],
   doors: [],
-  wallSegments: [], // walls converted to raycastable line edges — see generateWorld()
+  wallSegments: [], 
   player: null,
   enemies: [],
   bullets: [],
   pickups: [],
   currency: 0,
-  activePowerup: null, // { type: 'speed', timeLeft: seconds } or null
+  activePowerup: null, 
   camera: { x: 0, y: 0 },
   keys: { w: false, a: false, s: false, d: false },
   mouse: { x: 0, y: 0 },
@@ -125,15 +107,11 @@ const gameState = {
   gameWon: false,
   currentRoomIndex: -1,
   roomFlash: 0, // 0..1, brief visual pulse on entering a new room, decays over time
-  visionMode: true, // true = fog-of-war restricted vision, false = full map visible
+  visionMode: true, // true = fog of war restricted vision, false = full map visible
   worldW: 0,
   worldH: 0
 };
 
-// ===========================================================
-// WORLD GENERATION — builds rooms/walls/doors ONCE. This does not
-// need to be redone on restart since the layout is deterministic.
-// ===========================================================
 function roomOrigin(col, row) {
   return {
     x: GAP + col * (ROOM + GAP),
@@ -190,9 +168,6 @@ function generateWorld() {
   gameState.worldW = GAP + COLS * (ROOM + GAP);
   gameState.worldH = HUD_H + GAP + ROWS * (ROOM + GAP);
 
-  // Raycasting works on line segments, not rectangles — so every wall
-  // rect becomes its 4 boundary edges. A ray can only be "blocked" by
-  // crossing one of these lines, never by the rectangle's interior.
   const wallSegments = [];
   for (const w of walls) {
     wallSegments.push({ x1: w.x,       y1: w.y,       x2: w.x + w.w, y2: w.y });       // top
@@ -203,10 +178,6 @@ function generateWorld() {
   gameState.wallSegments = wallSegments;
 }
 
-// Two archetypes with meaningfully different behavior, not just palette
-// swaps: GRUNT closes the distance and is comparatively fragile/fast to
-// kill; TURRET never moves at all, but sees farther, hits harder, and
-// has more HP to compensate for being an easier target to out-position.
 const ENEMY_TYPES = {
   grunt: {
     r: 11, hp: 30, color: '#e02020',
@@ -240,11 +211,11 @@ function spawnEnemies() {
       maxHp: t.hp,
       alive: true,
       color: t.color,
-      // Full state machine: idle -> alert -> chasing -> attacking -> dead
+     
       state: 'idle',
       alertTimer: 0,
-      alertDuration: 0.4,      // brief "I noticed something" pause before committing
-      leashMultiplier: 1.6,    // give up and return to idle beyond detectRange * this
+      alertDuration: 0.4,      
+      leashMultiplier: 1.6,    
       detectRange: t.detectRange,
       attackRange: t.attackRange,
       chaseSpeed: t.chaseSpeed,
@@ -270,9 +241,7 @@ function spawnEnemies() {
 function spawnPickups() {
   const pickups = [];
   for (const room of gameState.rooms) {
-    // Offset the seed so this stream of random numbers is independent
-    // from the one spawnEnemies() already drew from this room's seed —
-    // otherwise a pickup would land on the exact same spot as the enemy.
+  
     const r = seededRandom(Math.floor(room.seed * 100000) + 777);
     if (r() > 0.6) continue; // not every room gets a pickup
 
@@ -297,8 +266,6 @@ function spawnPlayer() {
   };
 }
 
-// initGame() — (re)initializes everything that changes during play.
-// Called once on load, and again on restart, WITHOUT reloading the page.
 function initGame() {
   spawnPlayer();
   spawnEnemies();
@@ -316,11 +283,6 @@ function initGame() {
   gameState.currentRoomIndex = -1;
 }
 
-// ===========================================================
-// AUDIO — synthesized with the Web Audio API (oscillator + gain),
-// no external sound files needed. Browsers block audio until a
-// user gesture; our first click (to shoot) satisfies that.
-// ===========================================================
 let audioCtx = null;
 function getAudioCtx() {
   if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -340,7 +302,7 @@ function playTone(freq, duration, type, volume) {
     osc.start();
     gain.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + duration);
     osc.stop(ac.currentTime + duration);
-  } catch (err) { /* audio not critical to gameplay — fail silently */ }
+  } catch (err) { /* audio not critical to gameplay fail silently */ }
 }
 const sfx = {
   playerShoot: () => playTone(880, 0.07, 'square', 0.07),
@@ -351,9 +313,7 @@ const sfx = {
   pickup:      () => playTone(700, 0.1, 'triangle', 0.1)
 };
 
-// ===========================================================
-// INPUT
-// ===========================================================
+
 canvas.addEventListener('mousemove', (e) => {
   const rect = canvas.getBoundingClientRect();
   gameState.mouse.x = e.clientX - rect.left;
@@ -389,9 +349,6 @@ window.addEventListener('keyup', (e) => {
   if (k === 'd' || k === 'arrowright') gameState.keys.d = false;
 });
 
-// ===========================================================
-// COLLISION HELPERS
-// ===========================================================
 function resolveWallCollision(ball) {
   for (const wall of gameState.walls) {
     const closestX = clamp(ball.x, wall.x, wall.x + wall.w);
@@ -468,19 +425,9 @@ function resolveBulletPlayer(b) {
   return false;
 }
 
-// ===========================================================
-// VISION — raycasting
-// ===========================================================
-
-// Given a ray (origin ox,oy + unit direction dx,dy) and a segment
-// (x1,y1)-(x2,y2), find where they cross.
-// Returns the distance along the ray to the crossing point, or null
-// if they don't cross in front of the ray / within the segment.
 function raySegmentIntersect(ox, oy, dx, dy, x1, y1, x2, y2) {
   const sx = x2 - x1, sy = y2 - y1; // segment's own direction vector
 
-  // denom is (ray direction) cross (segment direction). If it's ~0,
-  // the ray and segment are parallel and don't cross at a single point.
   const denom = sx * dy - sy * dx;
   if (Math.abs(denom) < 1e-9) return null;
 
@@ -501,16 +448,8 @@ function raySegmentIntersect(ox, oy, dx, dy, x1, y1, x2, y2) {
   return t1;
 }
 
-// Casts RAY_COUNT rays in a full circle from (ox,oy), finds the closest
-// wall each one hits (or VIEW_RADIUS if none), and returns the hit
-// points in angle order — which is exactly a polygon describing
-// everything visible from that point.
 function computeVisibilityPolygon(ox, oy, radius, rayCount) {
-  // Broad-phase culling: most of the map's walls are nowhere near the
-  // player, so it's wasteful to test every ray against every segment
-  // in the entire level. Filter down to only segments whose midpoint
-  // is within range first — cheap distance check, done once per frame
-  // instead of once per ray.
+ 
   const nearby = [];
   for (const seg of gameState.wallSegments) {
     const midX = (seg.x1 + seg.x2) / 2;
@@ -519,19 +458,11 @@ function computeVisibilityPolygon(ox, oy, radius, rayCount) {
     if (dx * dx + dy * dy <= (radius + 40) * (radius + 40)) nearby.push(seg);
   }
 
-  // Uniform angles give a roughly circular sweep, but two rays only a
-  // few degrees apart can land on opposite sides of a wall corner —
-  // one skimming past into open space, one hitting the wall right
-  // there. Connecting those two very-different-length points with a
-  // straight line (which we must, to fill a polygon) draws a long
-  // false-visibility sliver straight through solid geometry. Fix:
-  // also cast rays AT each nearby corner, and a hair to each side of
-  // it, so the shadow edge is captured precisely instead of guessed
-  // at by whatever the uniform grid happened to land near.
+
   const angleSet = new Set();
   for (let i = 0; i < rayCount; i++) angleSet.add((i / rayCount) * Math.PI * 2);
 
-  const CORNER_EPS = 0.0003; // radians — a hair to each side of a corner
+  const CORNER_EPS = 0.0003; 
   for (const seg of nearby) {
     for (const [ex, ey] of [[seg.x1, seg.y1], [seg.x2, seg.y2]]) {
       const a = Math.atan2(ey - oy, ex - ox);
@@ -545,7 +476,7 @@ function computeVisibilityPolygon(ox, oy, radius, rayCount) {
   const points = [];
   for (const angle of angles) {
     const dx = Math.cos(angle), dy = Math.sin(angle);
-    let closestDist = radius; // default: nothing hit, ray reaches full view distance
+    let closestDist = radius; 
 
     for (const seg of nearby) {
       const t = raySegmentIntersect(ox, oy, dx, dy, seg.x1, seg.y1, seg.x2, seg.y2);
@@ -602,8 +533,6 @@ function updateBullets(dt) {
     const b = bullets[i];
     b.life -= dt;
 
-    // Tunneling fix: sub-step fast movement so no single check can
-    // skip past a wall or entity thinner than the distance travelled.
     const totalDist = Math.hypot(b.vx, b.vy) * dt;
     const maxStep = WALL_T / 2;
     const steps = Math.max(1, Math.ceil(totalDist / maxStep));
@@ -628,9 +557,6 @@ function updateBullets(dt) {
   }
 }
 
-// ===========================================================
-// ENEMIES
-// ===========================================================
 function updateEnemies(dt) {
   const player = gameState.player;
   for (const e of gameState.enemies) {
@@ -645,9 +571,7 @@ function updateEnemies(dt) {
     switch (e.state) {
 
       case 'idle': {
-        // Two independent triggers, evaluated separately per the spec:
-        // a directional vision cone, and a close-range "notices you
-        // regardless of facing" proximity/sound trigger.
+        
         let detected = false;
         if (dist < e.closeRange) {
           detected = true;
@@ -665,12 +589,9 @@ function updateEnemies(dt) {
       }
 
       case 'alert': {
-        // A brief "noticed something" beat before committing to chase —
-        // gives the player a fair reaction window instead of the bot
-        // reacting with zero-latency omniscience the instant it detects.
         e.alertTimer -= dt;
         if (e.alertTimer <= 0) e.state = 'chasing';
-        if (dist > leashRange) e.state = 'idle'; // lost interest before fully alerting
+        if (dist > leashRange) e.state = 'idle'; 
         break;
       }
 
@@ -679,10 +600,7 @@ function updateEnemies(dt) {
           e.state = 'attacking';
           break;
         }
-        // chaseSpeed of 0 (turrets) means this branch simply does nothing
-        // but the state can still legally reach 'chasing' briefly —
-        // it'll fall straight into 'attacking' next frame once in range,
-        // since attackRange >= detectRange for the turret preset.
+      
         if (e.chaseSpeed > 0) {
           const nx = dx / dist, ny = dy / dist;
           e.x += nx * e.chaseSpeed * dt;
@@ -716,9 +634,7 @@ function updateEnemies(dt) {
   }
 }
 
-// ===========================================================
-// PICKUPS (currency + one simple powerup)
-// ===========================================================
+
 function updatePickups(dt) {
   const player = gameState.player;
 
@@ -738,10 +654,7 @@ function updatePickups(dt) {
     }
   }
 
-  // Count the active powerup down and revert its effect when it expires
-  // — reverting explicitly to PLAYER_BASE_SPEED (not just "whatever it
-  // was before") avoids compounding if a second speed pickup were ever
-  // collected while one is still active.
+  
   if (gameState.activePowerup) {
     gameState.activePowerup.timeLeft -= dt;
     if (gameState.activePowerup.timeLeft <= 0) {
@@ -751,9 +664,6 @@ function updatePickups(dt) {
   }
 }
 
-// ===========================================================
-// ROOM TRACKING (for room-transition sound + future per-room logic)
-// ===========================================================
 function updateCurrentRoom() {
   const player = gameState.player;
   const idx = gameState.rooms.findIndex(r =>
@@ -769,30 +679,19 @@ function updateCurrentRoom() {
   }
 }
 
-// ===========================================================
-// CAMERA
-// ===========================================================
-const CAMERA_SMOOTH = 10; // higher = camera catches up faster; lower = laggier/smoother
-
+const CAMERA_SMOOTH = 10; 
 function updateCamera(dt) {
   const player = gameState.player;
   const targetX = clamp(player.x - canvas.width / 2, 0, Math.max(0, gameState.worldW - canvas.width));
   const targetY = clamp(player.y - canvas.height / 2, 0, Math.max(0, gameState.worldH - canvas.height));
 
-  // Exponential smoothing: move a fraction of the remaining distance to
-  // the target each frame, instead of jumping straight to it. The
-  // fraction is scaled by dt (via Math.min(1, CAMERA_SMOOTH*dt)) so the
-  // catch-up speed stays consistent whether the game runs at 30fps or
-  // 144fps — without this, the camera would visibly lag more on faster
-  // machines and less on slower ones, purely from frame-rate differences.
+
   const t = Math.min(1, CAMERA_SMOOTH * dt);
   gameState.camera.x += (targetX - gameState.camera.x) * t;
   gameState.camera.y += (targetY - gameState.camera.y) * t;
 }
 
-// ===========================================================
-// UPDATE
-// ===========================================================
+
 function update(dt) {
   if (gameState.paused || gameState.gameOver || gameState.gameWon) return;
 
@@ -829,15 +728,13 @@ function update(dt) {
   updateCurrentRoom();
   updateCamera(dt);
 
-  // Decay the room-entry flash smoothly back to 0 over ~0.35s
+
   gameState.roomFlash = Math.max(0, gameState.roomFlash - dt / 0.35);
 
   if (player.hp <= 0) gameState.gameOver = true;
 }
 
-// ===========================================================
-// RENDER
-// ===========================================================
+
 function formatTime(t) {
   const m = Math.floor(t / 60);
   const s = Math.floor(t % 60);
@@ -849,18 +746,13 @@ function renderFog() {
   const poly = computeVisibilityPolygon(player.x, player.y, VIEW_RADIUS, RAY_COUNT);
 
   fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
-  // Slightly translucent instead of pure opaque black — areas outside
-  // sight are still heavily obscured, but don't read as a flat void.
+ 
   fogCtx.fillStyle = 'rgba(0, 0, 0, 0.88)';
   fogCtx.fillRect(0, 0, fogCanvas.width, fogCanvas.height);
 
   fogCtx.save();
   fogCtx.globalCompositeOperation = 'destination-out';
-  // Blurring the cutout softens its edges — without this, the visibility
-  // polygon's straight ray-to-ray segments are visible as hard facets,
-  // which reads as a rigid geometric "cone" instead of natural light
-  // spilling into a space. This blurs BOTH the wall-shadow edges and the
-  // outer view-distance boundary uniformly, in one cheap step.
+
   fogCtx.filter = 'blur(16px)';
   fogCtx.beginPath();
   fogCtx.moveTo(poly[0].x - gameState.camera.x, poly[0].y - gameState.camera.y);
@@ -869,7 +761,7 @@ function renderFog() {
   }
   fogCtx.closePath();
   fogCtx.fill();
-  fogCtx.restore(); // also resets the filter, since it was set inside save/restore
+  fogCtx.restore(); 
 
   ctx.drawImage(fogCanvas, 0, 0);
 }
@@ -903,10 +795,7 @@ function draw() {
     if (!e.alive) continue;
 
     if (e.state === 'idle') {
-      // Clip to the enemy's own room — otherwise the wedge (which can be
-      // wider than a room, e.g. the turret's detectRange of 300 vs a
-      // 160px room) gets drawn straight through the wall and washes out
-      // into the corridor, even though the enemy itself can't go there.
+     
       ctx.save();
       ctx.beginPath();
       ctx.rect(e.roomX, e.roomY, e.roomSize, e.roomSize);
@@ -990,11 +879,7 @@ function draw() {
     }
   }
 
-  // -------------------------------------------------------
-  // HUD — fixed to screen space (drawn after ctx.restore(), so
-  // it ignores the camera translate). Uses canvas.width/height
-  // instead of hardcoded pixels, so it adapts to any window size.
-  // -------------------------------------------------------
+
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 20px Arial';
   ctx.fillText('Health: ' + Math.ceil(player.hp), 16, 26);
@@ -1041,11 +926,6 @@ function draw() {
   }
 }
 
-// ===========================================================
-// main_game_loop — the single entry point driven by
-// requestAnimationFrame. Reads dt, calls update() then draw(),
-// and NEVER reconstructs gameState — it only mutates it in place.
-// ===========================================================
 let lastTime = performance.now();
 
 function main_game_loop(now) {
